@@ -104,6 +104,8 @@ window.eval(readFileSync(join(ROOT, 'public', 'assets', 'admin.js'), 'utf8'));
 doc.dispatchEvent(new window.Event('DOMContentLoaded'));
 
 let testId = '';
+let groupParentId = '';
+let groupChildId = '';
 try {
   const booted = await waitFor(
     () => doc.querySelector('#content .group') || doc.querySelector('#content .empty') || doc.querySelector('#content .err-banner'),
@@ -129,8 +131,62 @@ try {
   const createdJson = await created.json();
   testId = createdJson.link && createdJson.link.id;
   ok('创建 UI 测试书签', created.status === 200 && !!testId);
+
+  // 创建父子分组和子分组书签，验证前台二级分组
+  const pgRes = await window.fetch(BASE + '/api/admin/group', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ action: 'create', group: { name: 'UI测试父组', icon: '🧪' } })
+  });
+  const pgJson = await pgRes.json();
+  groupParentId = pgJson.group && pgJson.group.id;
+  const cgRes = await window.fetch(BASE + '/api/admin/group', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ action: 'create', group: { name: 'UI测试子组', icon: '🧩', parentId: groupParentId } })
+  });
+  const cgJson = await cgRes.json();
+  groupChildId = cgJson.group && cgJson.group.id;
+  const childLink = await window.fetch(BASE + '/api/admin/link', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({
+      action: 'create',
+      link: { title: 'UI子组书签', url: 'https://ui-sub.invalid/', desc: '子分组描述', groupId: groupChildId, visibility: 'public' }
+    })
+  });
+  ok('创建父子分组及子组书签',
+    pgRes.status === 200 && cgRes.status === 200 && childLink.status === 200 && !!groupChildId,
+    'parent=' + groupParentId + ' child=' + groupChildId);
+
   await window.NavBoxAdmin.reload();
   await sleep(400);
+
+  const subSection = [...doc.querySelectorAll('#content .subgroup')]
+    .find(x => (x.textContent || '').indexOf('UI测试子组') > -1);
+  ok('前台渲染二级分组',
+    !!subSection && [...subSection.querySelectorAll('.card .c-title')].some(x => x.textContent === 'UI子组书签'),
+    subSection ? subSection.className : 'subgroup missing');
+
+  // 分组管理页渲染子分组
+  doc.querySelector('#adminTabs [data-tab="groups"]').dispatchEvent(new window.MouseEvent('click', { bubbles: true }));
+  ok('分组管理页已渲染', await waitFor(() => doc.querySelector('#grpList .list-item'), 6000));
+  const childRow = [...doc.querySelectorAll('#grpList .list-item')]
+    .find(r => (r.textContent || '').indexOf('UI测试子组') > -1);
+  ok('分组管理页渲染子分组行',
+    !!childRow && childRow.classList.contains('sub-group-row'),
+    childRow ? childRow.className : 'child row missing');
+  if (childRow) {
+    childRow.querySelector('[data-act="edit"]').dispatchEvent(new window.MouseEvent('click', { bubbles: true }));
+    const parentShown = await waitFor(() => doc.querySelector('#gParent'), 4000);
+    ok('子分组编辑窗口显示上级分组',
+      parentShown && doc.querySelector('#gParent').value === groupParentId,
+      parentShown ? doc.querySelector('#gParent').value : 'dialog missing');
+    const closeBtn = doc.querySelector('.sub-modal .sub-close');
+    if (closeBtn) closeBtn.dispatchEvent(new window.MouseEvent('click', { bubbles: true }));
+  } else {
+    ok('子分组编辑窗口显示上级分组', false, 'child row missing');
+  }
 
   // ---------------- 外观：书签大小 + 背景 ----------------
   doc.querySelector('#adminTabs [data-tab="style"]').dispatchEvent(new window.MouseEvent('click', { bubbles: true }));
@@ -303,6 +359,14 @@ try {
         body: JSON.stringify({ action: 'delete', ids: [testId] })
       });
       console.log('  ✅ 已清理 UI 测试书签');
+    }
+    if (groupParentId) {
+      await window.fetch(BASE + '/api/admin/group', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ action: 'delete', id: groupParentId, force: true })
+      });
+      console.log('  ✅ 已清理 UI 测试父子分组');
     }
     await window.fetch(BASE + '/api/admin/background', {
       method: 'POST',

@@ -374,9 +374,9 @@ function mergeSettings(stored) {
 
 function defaultGroups() {
   return [
-    { id: 'grp_common', name: '常用', icon: '⭐', order: 1, collapsed: false },
-    { id: 'grp_dev', name: '开发工具', icon: '🛠️', order: 2, collapsed: false },
-    { id: 'grp_media', name: '影音娱乐', icon: '🎬', order: 3, collapsed: false }
+    { id: 'grp_common', name: '常用', icon: '⭐', order: 1, collapsed: false, parentId: '' },
+    { id: 'grp_dev', name: '开发工具', icon: '🛠️', order: 2, collapsed: false, parentId: '' },
+    { id: 'grp_media', name: '影音娱乐', icon: '🎬', order: 3, collapsed: false, parentId: '' }
   ];
 }
 
@@ -492,12 +492,14 @@ function normalizeLink(input, fallback = {}) {
 }
 
 function normalizeGroup(input, fallback = {}) {
+  const parentRaw = input.parentId !== undefined ? input.parentId : fallback.parentId;
   return {
     id: input.id || fallback.id || uid('grp'),
     name: String(input.name || fallback.name || '新分组').slice(0, 40),
     icon: String(input.icon !== undefined ? input.icon : (fallback.icon || '')).slice(0, 16),
     order: Number.isFinite(+input.order) ? +input.order : (fallback.order || 0),
-    collapsed: !!(input.collapsed !== undefined ? input.collapsed : fallback.collapsed)
+    collapsed: !!(input.collapsed !== undefined ? input.collapsed : fallback.collapsed),
+    parentId: parentRaw ? String(parentRaw).slice(0, 80) : ''
   };
 }
 
@@ -765,43 +767,65 @@ async function maybeAutoBackup(kv, waitUntil) {
  * 导入
  * ------------------------------------------------------------------ */
 
-/** 解析 Netscape Bookmark HTML */
+/** 解析 Netscape Bookmark HTML（支持嵌套分组，最多保留两级） */
 function parseBookmarkHtml(html) {
   const groups = [];
   const links = [];
-  const groupNameSet = new Set();
-  // <H3 ...>分组名</H3> 之后紧跟的 <DL><p> 内的 A 标签属于该分组
-  const h3Re = /<H3[^>]*>([\s\S]*?)<\/H3>|<A\s+([^>]*)>([\s\S]*?)<\/A>/gi;
-  let currentGroup = '导入分组';
-  let m;
+  const groupKey = new Map();
+  const stack = [];
+  let pendingGroupId = '';
   const stripTags = s => s.replace(/<[^>]+>/g, '').replace(/&amp;/g, '&').replace(/&lt;/g, '<')
     .replace(/&gt;/g, '>').replace(/&quot;/g, '"').replace(/&#39;/g, "'").replace(/&nbsp;/g, ' ').trim();
   const attr = (attrs, name) => {
     const r = attrs.match(new RegExp(name + '\\s*=\\s*"([^"]*)"', 'i'));
     return r ? r[1] : '';
   };
-  while ((m = h3Re.exec(html)) !== null) {
-    if (m[1] !== undefined) {
-      const name = stripTags(m[1]) || '导入分组';
-      currentGroup = name;
-      if (!groupNameSet.has(name)) {
-        groupNameSet.add(name);
-        groups.push({ id: uid('grp'), name: name.slice(0, 40), icon: '', order: groups.length + 1, collapsed: false });
+  const tokenRe = /<H3[^>]*>([\s\S]*?)<\/H3>|<A\s+([^>]*)>([\s\S]*?)<\/A>|<DL\b[^>]*>|<\/DL\s*>/gi;
+  let m;
+  while ((m = tokenRe.exec(html)) !== null) {
+    const token = m[0];
+    if (/^<DL/i.test(token)) {
+      if (pendingGroupId) {
+        stack.push(pendingGroupId);
+        pendingGroupId = '';
       }
-    } else if (m[2] !== undefined) {
+      continue;
+    }
+    if (/^<\/DL/i.test(token)) {
+      if (stack.length) stack.pop();
+      continue;
+    }
+    if (m[1] !== undefined) {
+      const name = stripTags(m[1]) || '分组';
+      // 只支持两级：父级取自最外层分组；若输入本身超过两级，则拍平到第二级
+      const parentId = stack.length ? stack[0] : '';
+      const key = parentId + '\u0000' + name;
+      let g = groupKey.get(key);
+      if (!g) {
+        g = {
+          id: uid('grp'), name: name.slice(0, 40), icon: '',
+          order: groups.length + 1, collapsed: false, parentId
+        };
+        groups.push(g);
+        groupKey.set(key, g);
+      }
+      pendingGroupId = g.id;
+      continue;
+    }
+    if (m[2] !== undefined) {
       const attrs = m[2];
       const href = attr(attrs, 'HREF');
       if (!href || /^(javascript|data|file):/i.test(href)) continue;
       const title = stripTags(m[3] || '') || href;
       const icon = attr(attrs, 'ICON');
       const privateFlag = attr(attrs, 'PRIVATE');
-      const g = groups.find(x => x.name === currentGroup) || groups[0];
+      const gid = stack.length ? stack[stack.length - 1] : '';
       links.push({
         id: uid('lnk'),
-        groupId: g ? g.id : '',
+        groupId: gid,
         title: title.slice(0, 80),
         url: href.slice(0, 2000),
-        desc: '',
+        desc: attr(attrs, 'DESCRIPTION').slice(0, 300),
         icon: icon ? icon.slice(0, 5000) : '',
         iconType: icon ? 'custom' : 'auto',
         visibility: privateFlag === '1' ? 'private' : 'public',
@@ -811,8 +835,13 @@ function parseBookmarkHtml(html) {
       });
     }
   }
-  if (groups.length === 0) {
-    groups.push({ id: uid('grp'), name: '导入分组', icon: '', order: 1, collapsed: false });
+  // 根级直接挂着的书签归入一个默认分组
+  if (groups.length === 0 && links.length > 0) {
+    groups.push({ id: uid('grp'), name: '导入分组', icon: '', order: 1, collapsed: false, parentId: '' });
+  }
+  if (groups.length) {
+    const firstGid = groups[0].id;
+    links.forEach(l => { if (!l.groupId) l.groupId = firstGid; });
   }
   return { groups, links };
 }
@@ -827,6 +856,14 @@ async function applyImport(kv, data, mode) {
 
     if (mode === 'replace') {
       const groups = inGroups.map((g, i) => normalizeGroup({ ...g, order: i + 1 }));
+      // 只保留合法两级：父分组必须存在，且父分组自身不能再有父级
+      const byId = {};
+      groups.forEach(g => { byId[g.id] = g; });
+      groups.forEach(g => {
+        if (!g.parentId) return;
+        const p = byId[g.parentId];
+        if (!p || p.id === g.id || p.parentId) g.parentId = '';
+      });
       const links = inLinks.map((l, i) => normalizeLink({ ...l, order: i + 1 }, {}));
       await writeJSON(kv, K.groups, groups);
       await writeJSON(kv, K.links, links);
@@ -842,18 +879,33 @@ async function applyImport(kv, data, mode) {
       return { mode: 'replace', groups: groups.length, links: links.length };
     }
 
-    // merge：按 URL 去重追加
+    // merge：按 URL 去重追加；分组按「同级同名」复用，保留父子关系
     const curGroups = (await readJSON(kv, K.groups, [])) || [];
     const curLinks = (await readJSON(kv, K.links, [])) || [];
     const idMap = {};
     let gOrder = curGroups.reduce((mx, g) => Math.max(mx, g.order || 0), 0);
-    inGroups.forEach(g => {
-      const exist = curGroups.find(x => x.name === g.name);
-      if (exist) { idMap[g.id] = exist.id; return; }
-      const ng = normalizeGroup({ ...g, order: ++gOrder });
+
+    const inById = {};
+    inGroups.forEach(g => { inById[g.id] = g; });
+    const topIn = inGroups.filter(g => !g.parentId || !inById[g.parentId]);
+    const topIds = new Set(topIn.map(g => g.id));
+    const childIn = inGroups.filter(g => topIds.has(g.parentId));
+    const leftover = inGroups.filter(g => !topIds.has(g.id) && childIn.indexOf(g) === -1);
+
+    const ensureGroup = (g, mappedParentId) => {
+      const parentId = mappedParentId || '';
+      const name = String(g.name || '新分组').slice(0, 40);
+      const exist = curGroups.find(x => x.name === name && (x.parentId || '') === parentId);
+      if (exist) { idMap[g.id] = exist.id; return exist; }
+      const ng = normalizeGroup({ ...g, parentId, order: ++gOrder });
       curGroups.push(ng);
       idMap[g.id] = ng.id;
-    });
+      return ng;
+    };
+    topIn.forEach(g => ensureGroup(g, ''));
+    childIn.forEach(g => ensureGroup(g, idMap[g.parentId] || ''));
+    leftover.forEach(g => ensureGroup(g, ''));
+
     const urlSet = new Set(curLinks.map(l => l.url));
     let lOrder = curLinks.reduce((mx, l) => Math.max(mx, l.order || 0), 0);
     let added = 0, skipped = 0;
@@ -883,30 +935,67 @@ async function applyImport(kv, data, mode) {
 }
 
 function buildBookmarkHtml(groups, links, settings) {
-  const sortedGroups = sortGroups(groups);
+  const all = sortGroups(groups);
   const sortedLinks = sortLinks(links);
+  const byId = {};
+  all.forEach(g => { byId[g.id] = g; });
+  const top = all.filter(g => !g.parentId || !byId[g.parentId]);
+  const children = {};
+  all.forEach(g => {
+    if (g.parentId && byId[g.parentId]) {
+      (children[g.parentId] = children[g.parentId] || []).push(g);
+    }
+  });
   const esc = s => String(s == null ? '' : s)
     .replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;').replace(/"/g, '&quot;');
+  const direct = gid => sortedLinks.filter(l => l.groupId === gid);
+  const linkLine = (l, indent) => {
+    const attrs = [`HREF="${esc(l.url)}"`];
+    if (l.icon) attrs.push(`ICON="${esc(l.icon)}"`);
+    if (l.visibility === 'private') attrs.push('PRIVATE="1"');
+    if (l.desc) attrs.push(`DESCRIPTION="${esc(l.desc)}"`);
+    return indent + `<DT><A ${attrs.join(' ')}>${esc(l.title)}</A>\n`;
+  };
+
   let body = '';
-  sortedGroups.forEach(g => {
-    const items = sortedLinks.filter(l => l.groupId === g.id);
-    if (items.length === 0) return;
-    body += `    <DT><H3>${esc(g.name)}</H3>\n    <DL><p>\n`;
-    items.forEach(l => {
-      const attrs = [`HREF="${esc(l.url)}"`];
-      if (l.icon) attrs.push(`ICON="${esc(l.icon)}"`);
-      if (l.visibility === 'private') attrs.push('PRIVATE="1"');
-      if (l.desc) attrs.push(`DESCRIPTION="${esc(l.desc)}"`);
-      body += `        <DT><A ${attrs.join(' ')}>${esc(l.title)}</A>\n`;
-    });
+  const rendered = new Set();
+
+  function renderChild(parent, indent) {
+    const items = direct(parent.id);
+    if (!items.length) return;
+    rendered.add(parent.id);
+    body += indent + `<DT><H3>${esc(parent.name)}</H3>\n`;
+    body += indent + `<DL><p>\n`;
+    items.forEach(l => { body += linkLine(l, indent + '    '); });
+    body += indent + `</DL><p>\n`;
+  }
+
+  top.forEach(p => {
+    const kids = (children[p.id] || []).filter(k => direct(k.id).length > 0);
+    const items = direct(p.id);
+    if (!items.length && !kids.length) return;
+    rendered.add(p.id);
+    body += `    <DT><H3>${esc(p.name)}</H3>\n    <DL><p>\n`;
+    items.forEach(l => { body += linkLine(l, '        '); });
+    kids.forEach(k => renderChild(k, '        '));
     body += `    </DL><p>\n`;
   });
-  const orphan = sortedLinks.filter(l => !sortedGroups.some(g => g.id === l.groupId));
+
+  // 兼容异常数据：父级缺失或层级过深的剩余分组，按顶级分组导出
+  all.forEach(g => {
+    if (rendered.has(g.id)) return;
+    const items = direct(g.id);
+    if (!items.length) return;
+    rendered.add(g.id);
+    body += `    <DT><H3>${esc(g.name)}</H3>\n    <DL><p>\n`;
+    items.forEach(l => { body += linkLine(l, '        '); });
+    body += `    </DL><p>\n`;
+  });
+
+  const orphan = sortedLinks.filter(l => !all.some(g => g.id === l.groupId));
   if (orphan.length) {
     body += `    <DT><H3>未分组</H3>\n    <DL><p>\n`;
-    orphan.forEach(l => {
-      body += `        <DT><A HREF="${esc(l.url)}"${l.visibility === 'private' ? ' PRIVATE="1"' : ''}>${esc(l.title)}</A>\n`;
-    });
+    orphan.forEach(l => { body += linkLine(l, '        '); });
     body += `    </DL><p>\n`;
   }
   return `<!DOCTYPE NETSCAPE-Bookmark-file-1>
@@ -1272,8 +1361,16 @@ async function handle(path, method, request, context) {
         let groups = (await readJSON(kv, K.groups, [])) || [];
 
         if (action === 'create') {
-          const maxOrder = groups.reduce((mx, g) => Math.max(mx, g.order || 0), 0);
-          const ng = normalizeGroup({ ...body.group, order: maxOrder + 1 });
+          const parentId = String((body.group && body.group.parentId) || '').slice(0, 80);
+          if (parentId) {
+            const parent = groups.find(g => g.id === parentId);
+            if (!parent) return withCors(err('上级分组不存在', 400));
+            if (parent.parentId) return withCors(err('最多支持二级分组，不能挂在子分组下', 400));
+          }
+          // 顺序按同一级分组的最大值递增，子分组不会影响顶级分组的排序
+          const siblings = groups.filter(g => (g.parentId || '') === parentId);
+          const maxOrder = siblings.reduce((mx, g) => Math.max(mx, g.order || 0), 0);
+          const ng = normalizeGroup({ ...body.group, parentId, order: maxOrder + 1 });
           groups.push(ng);
           await writeJSON(kv, K.groups, groups);
           return withCors(json({ ok: true, group: ng }));
@@ -1281,23 +1378,66 @@ async function handle(path, method, request, context) {
         if (action === 'update') {
           const idx = groups.findIndex(g => g.id === body.id);
           if (idx < 0) return withCors(err('分组不存在', 404));
-          groups[idx] = normalizeGroup(body.group || {}, groups[idx]);
+          const cur = groups[idx];
+          const patch = body.group || {};
+          let parentId = patch.parentId !== undefined
+            ? String(patch.parentId || '').slice(0, 80)
+            : (cur.parentId || '');
+          if (parentId === cur.id) return withCors(err('分组不能作为自己的上级', 400));
+          if (parentId) {
+            const parent = groups.find(g => g.id === parentId);
+            if (!parent) return withCors(err('上级分组不存在', 400));
+            if (parent.parentId) return withCors(err('最多支持二级分组，不能挂在子分组下', 400));
+            const childCount = groups.filter(g => (g.parentId || '') === cur.id).length;
+            if (childCount > 0) {
+              return withCors(err('该分组下还有 ' + childCount + ' 个子分组，不能改为子分组', 409,
+                { children: childCount }));
+            }
+          }
+          const next = normalizeGroup({ ...patch, parentId }, cur);
+          // 更换上级时，把顺序排到目标同级分组的末尾
+          if (parentId !== (cur.parentId || '')) {
+            const siblings = groups.filter(g => g.id !== cur.id && (g.parentId || '') === parentId);
+            next.order = siblings.reduce((mx, g) => Math.max(mx, g.order || 0), 0) + 1;
+          }
+          groups[idx] = next;
           await writeJSON(kv, K.groups, groups);
           return withCors(json({ ok: true, group: groups[idx] }));
         }
         if (action === 'delete') {
           const gid = body.id;
-          const links = (await readJSON(kv, K.links, [])) || [];
-          const affected = links.filter(l => l.groupId === gid).length;
-          if (affected > 0 && !body.force) {
-            return withCors(err(`该分组下还有 ${affected} 个书签，请确认是否一并删除`, 409, { affected }));
+          if (!groups.some(g => g.id === gid)) return withCors(err('分组不存在', 404));
+          // 收集自身 + 所有后代分组（正常只有两级，这里递归兼容旧数据）
+          const removeIds = new Set([gid]);
+          let grew = true;
+          while (grew) {
+            grew = false;
+            groups.forEach(g => {
+              if (g.parentId && removeIds.has(g.parentId) && !removeIds.has(g.id)) {
+                removeIds.add(g.id);
+                grew = true;
+              }
+            });
           }
-          groups = groups.filter(g => g.id !== gid);
+          const childCount = removeIds.size - 1;
+          const links = (await readJSON(kv, K.links, [])) || [];
+          const affected = links.filter(l => removeIds.has(l.groupId)).length;
+          if ((affected > 0 || childCount > 0) && !body.force) {
+            return withCors(err(
+              '该分组下还有 ' + affected + ' 个书签' +
+              (childCount ? '、' + childCount + ' 个子分组' : '') +
+              '，请确认是否一并删除', 409, { affected, children: childCount }));
+          }
+          groups = groups.filter(g => !removeIds.has(g.id));
           await writeJSON(kv, K.groups, groups);
           if (body.force) {
-            await writeJSON(kv, K.links, links.filter(l => l.groupId !== gid));
+            await writeJSON(kv, K.links, links.filter(l => !removeIds.has(l.groupId)));
           }
-          return withCors(json({ ok: true, deletedLinks: body.force ? affected : 0 }));
+          return withCors(json({
+            ok: true,
+            deletedLinks: body.force ? affected : 0,
+            deletedGroups: body.force ? removeIds.size : 1
+          }));
         }
         if (action === 'reorder') {
           const orders = Array.isArray(body.orders) ? body.orders : [];

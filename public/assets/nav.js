@@ -652,15 +652,86 @@
     });
 
     const groups = state.groups.slice().sort((a, b) => (a.order || 0) - (b.order || 0));
-    const orderedGids = groups.map(g => g.id).filter(id => byGroup[id]);
-    Object.keys(byGroup).forEach(id => { if (orderedGids.indexOf(id) === -1) orderedGids.push(id); });
+    const groupMap = {};
+    groups.forEach(g => { groupMap[g.id] = g; });
+    const childrenMap = {};
+    groups.forEach(g => {
+      if (g.parentId && groupMap[g.parentId] && g.parentId !== g.id) {
+        (childrenMap[g.parentId] = childrenMap[g.parentId] || []).push(g);
+      }
+    });
 
     const frag = document.createDocumentFragment();
     const searchOpenNewTab = !(state.settings && state.settings.search && state.settings.search.openInNewTab === false);
 
-    orderedGids.forEach(gid => {
-      const items = byGroup[gid];
-      const g = groups.find(x => x.id === gid);
+    function buildCard(l) {
+      const a = document.createElement('a');
+      a.className = 'card';
+      a.href = l.url;
+      a.target = searchOpenNewTab ? '_blank' : '_self';
+      a.rel = 'noopener noreferrer nofollow';
+      a.title = l.title + (l.desc ? ' — ' + l.desc : '') + '\n' + l.url;
+      a.dataset.id = l.id;
+
+      a.appendChild(buildIcon(l));
+
+      const body = document.createElement('div');
+      body.className = 'c-body';
+      body.innerHTML =
+        '<div class="c-title">' + highlight(l.title, state.query) + '</div>' +
+        (l.desc ? '<div class="c-desc">' + highlight(l.desc, state.query) + '</div>' : '');
+      a.appendChild(body);
+
+      if (l.visibility === 'private' && state.isAdmin &&
+          !(state.settings && state.settings.privateBadge === false)) {
+        const badge = document.createElement('span');
+        badge.className = 'c-badge';
+        badge.textContent = '私密';
+        badge.title = '此书签仅管理员登录后可见';
+        a.appendChild(badge);
+      }
+
+      a.addEventListener('click', () => trackClick(l.id));
+      return a;
+    }
+
+    function buildGrid(items) {
+      const grid = document.createElement('div');
+      grid.className = 'grid';
+      items.forEach(l => grid.appendChild(buildCard(l)));
+      return grid;
+    }
+
+    function buildSubgroup(child, items) {
+      const collapsed = state.query ? false : !!state.collapsed[child.id];
+      const sub = document.createElement('div');
+      sub.className = 'subgroup' + (collapsed ? ' collapsed' : '');
+      sub.dataset.gid = child.id;
+
+      const head = document.createElement('div');
+      head.className = 'subgroup-head';
+      head.innerHTML =
+        '<span class="g-icon">' + esc(child.icon || '📁') + '</span>' +
+        '<span class="g-name">' + highlight(child.name, state.query) + '</span>' +
+        '<span class="g-count">' + items.length + '</span>' +
+        '<span class="g-arrow">▼</span>';
+      head.addEventListener('click', () => {
+        sub.classList.toggle('collapsed');
+        if (!state.query) {
+          state.collapsed[child.id] = sub.classList.contains('collapsed');
+          try { localStorage.setItem(LS.collapsed, JSON.stringify(state.collapsed)); } catch (e) {}
+        }
+      });
+
+      sub.appendChild(head);
+      sub.appendChild(buildGrid(items));
+      return sub;
+    }
+
+    function buildSection(g, gid, directItems, childGroups) {
+      const total = directItems.length + childGroups.reduce((n, c) => {
+        return n + ((byGroup[c.id] && byGroup[c.id].length) || 0);
+      }, 0);
       const gName = g ? g.name : '未分组';
       const gIcon = g ? (g.icon || '📁') : '📁';
       const collapsed = state.query ? false : !!state.collapsed[gid];
@@ -674,7 +745,7 @@
       head.innerHTML =
         '<span class="g-icon">' + esc(gIcon) + '</span>' +
         '<span class="g-name">' + highlight(gName, state.query) + '</span>' +
-        '<span class="g-count">' + items.length + '</span>' +
+        '<span class="g-count">' + total + '</span>' +
         '<span class="g-arrow">▼</span>';
       head.addEventListener('click', () => {
         sec.classList.toggle('collapsed');
@@ -686,44 +757,33 @@
 
       const wrap = document.createElement('div');
       wrap.className = 'grid-wrap';
-      const grid = document.createElement('div');
-      grid.className = 'grid';
-
-      items.forEach(l => {
-        const a = document.createElement('a');
-        a.className = 'card';
-        a.href = l.url;
-        a.target = searchOpenNewTab ? '_blank' : '_self';
-        a.rel = 'noopener noreferrer nofollow';
-        a.title = l.title + (l.desc ? ' — ' + l.desc : '') + '\n' + l.url;
-        a.dataset.id = l.id;
-
-        a.appendChild(buildIcon(l));
-
-        const body = document.createElement('div');
-        body.className = 'c-body';
-        body.innerHTML =
-          '<div class="c-title">' + highlight(l.title, state.query) + '</div>' +
-          (l.desc ? '<div class="c-desc">' + highlight(l.desc, state.query) + '</div>' : '');
-        a.appendChild(body);
-
-        if (l.visibility === 'private' && state.isAdmin &&
-            !(state.settings && state.settings.privateBadge === false)) {
-          const badge = document.createElement('span');
-          badge.className = 'c-badge';
-          badge.textContent = '私密';
-          badge.title = '此书签仅管理员登录后可见';
-          a.appendChild(badge);
-        }
-
-        a.addEventListener('click', () => trackClick(l.id));
-        grid.appendChild(a);
+      if (directItems.length) wrap.appendChild(buildGrid(directItems));
+      childGroups.forEach(child => {
+        const items = byGroup[child.id];
+        if (items && items.length) wrap.appendChild(buildSubgroup(child, items));
       });
 
-      wrap.appendChild(grid);
       sec.appendChild(head);
       sec.appendChild(wrap);
       frag.appendChild(sec);
+    }
+
+    const rendered = new Set();
+    groups.forEach(g => {
+      // 顶级分组，或父级已丢失的子分组
+      if (g.parentId && groupMap[g.parentId]) return;
+      const direct = byGroup[g.id] || [];
+      const kids = (childrenMap[g.id] || []).filter(c => byGroup[c.id] && byGroup[c.id].length);
+      if (!direct.length && !kids.length) return;
+      rendered.add(g.id);
+      kids.forEach(c => rendered.add(c.id));
+      buildSection(g, g.id, direct, kids);
+    });
+
+    // 未分组 / 分组已删除 / 层级异常的数据，按独立分组展示
+    Object.keys(byGroup).forEach(gid => {
+      if (rendered.has(gid)) return;
+      buildSection(groupMap[gid] || null, gid, byGroup[gid], []);
     });
 
     host.innerHTML = '';
@@ -732,7 +792,9 @@
 
   function groupName(gid) {
     const g = state.groups.find(x => x.id === gid);
-    return g ? g.name : '未分组';
+    if (!g) return '未分组';
+    const p = g.parentId ? state.groups.find(x => x.id === g.parentId) : null;
+    return p ? p.name + ' / ' + g.name : g.name;
   }
 
   let trackQueue = null;

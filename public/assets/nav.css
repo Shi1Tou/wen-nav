@@ -253,6 +253,46 @@ img { display: block; }
 
 .grid-wrap { padding: 14px 16px 16px; }
 
+/* 二级分组 */
+.subgroup {
+  margin-top: 12px;
+  padding-top: 10px;
+  border-top: 1px dashed rgba(0, 0, 0, .08);
+}
+.subgroup:first-child { margin-top: 0; padding-top: 0; border-top: none; }
+.subgroup-head {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding: 6px 5px;
+  border-radius: 8px;
+  cursor: pointer;
+  user-select: none;
+  transition: background .15s;
+}
+.subgroup-head:hover { background: rgba(0, 0, 0, .035); }
+.subgroup-head .g-icon { font-size: 14px; line-height: 1; }
+.subgroup-head .g-name { font-weight: 650; font-size: 13.5px; letter-spacing: .2px; }
+.subgroup-head .g-count {
+  font-size: 10.5px;
+  padding: 1px 7px;
+  border-radius: 999px;
+  background: var(--accent-soft);
+  color: var(--accent);
+  font-weight: 600;
+}
+.subgroup-head .g-arrow {
+  margin-left: auto;
+  font-size: 10px;
+  opacity: .45;
+  transition: transform .22s;
+}
+.subgroup.collapsed .g-arrow { transform: rotate(-90deg); }
+.subgroup.collapsed > .grid { display: none; }
+.subgroup > .grid { margin-top: 8px; }
+body.theme-dark .subgroup { border-top-color: rgba(255, 255, 255, .08); }
+body.theme-dark .subgroup-head:hover { background: rgba(255, 255, 255, .05); }
+
 .grid {
   display: grid;
   grid-template-columns: repeat(auto-fill, minmax(var(--min-card-w), 1fr));

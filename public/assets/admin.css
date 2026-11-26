@@ -259,6 +259,7 @@ input[type=color] {
   transition: border-color .15s, box-shadow .15s;
 }
 .list-item:hover { border-color: #c8d2e8; box-shadow: 0 3px 12px rgba(30,50,100,.07); }
+.list-item.sub-group-row { background: #fbfcff; border-left: 3px solid rgba(79,124,255,.28); }
 .list-item.dragging { opacity: .45; }
 .list-item.drag-over { border-color: var(--accent); border-style: dashed; }
 

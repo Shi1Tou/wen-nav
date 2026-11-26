@@ -736,6 +736,108 @@ console.log('\n[16] 私密设置：批量可见性 / 书签大小 / 背景图片
   ok('清理设置测试分组及书签', del.status === 200 && del.data.deletedLinks === 3, JSON.stringify(del.data));
 }
 
+/* ---------- 17. 二级分组 ---------- */
+console.log('\n[17] 二级分组：创建 / 层级限制 / HTML 导入导出 / 级联删除');
+{
+  const lg = await call('/api/auth/login', { method: 'POST', body: { username: 'admin', password: 'admin123' } });
+  ok('为二级分组测试重新登录', lg.status === 200 && lg.data.ok === true);
+
+  const p = await call('/api/admin/group', { method: 'POST', body: { action: 'create', group: { name: '二级测试父', icon: '🧪' } } });
+  ok('创建父分组', p.status === 200 && p.data.group.parentId === '', JSON.stringify(p.data));
+  const pid = p.data.group.id;
+
+  const c = await call('/api/admin/group', {
+    method: 'POST', body: { action: 'create', group: { name: '二级测试子', icon: '🧩', parentId: pid } }
+  });
+  ok('创建子分组并保存 parentId', c.status === 200 && c.data.group.parentId === pid, JSON.stringify(c.data));
+  const cid = c.data.group.id;
+
+  const third = await call('/api/admin/group', {
+    method: 'POST', body: { action: 'create', group: { name: '三级分组', parentId: cid } }
+  });
+  ok('拒绝三级分组', third.status === 400, JSON.stringify(third.data));
+
+  const renP = await call('/api/admin/group', { method: 'POST', body: { action: 'update', id: pid, group: { name: '二级测试父改' } } });
+  ok('父分组重命名成功', renP.status === 200 && renP.data.group.name === '二级测试父改');
+
+  const moveParent = await call('/api/admin/group', {
+    method: 'POST', body: { action: 'update', id: pid, group: { name: '二级测试父改', parentId: 'grp_common' } }
+  });
+  ok('有子分组的分组不能改为子分组', moveParent.status === 409 && moveParent.data.children === 1,
+    JSON.stringify(moveParent.data));
+
+  const renC = await call('/api/admin/group', { method: 'POST', body: { action: 'update', id: cid, group: { name: '二级测试子改' } } });
+  ok('更新子分组保留 parentId', renC.status === 200 && renC.data.group.parentId === pid);
+
+  const lp = await call('/api/admin/link', {
+    method: 'POST', body: { action: 'create', link: { title: '父书签', url: 'https://sub-parent.test', groupId: pid } }
+  });
+  const lc = await call('/api/admin/link', {
+    method: 'POST', body: { action: 'create', link: { title: '子书签', url: 'https://sub-child.test', groupId: cid } }
+  });
+  ok('在父子分组下创建书签', lp.status === 200 && lc.status === 200);
+
+  const d = await call('/api/admin/data');
+  const pg = (d.data.groups || []).find(g => g.id === pid);
+  const cg = (d.data.groups || []).find(g => g.id === cid);
+  ok('管理数据返回父子关系', !!pg && !!cg && cg.parentId === pid);
+  const bs = await (await fetch(BASE + '/api/bootstrap')).json();
+  ok('前台 bootstrap 返回父子分组', (bs.groups || []).some(g => g.id === cid && g.parentId === pid));
+
+  const html = await call('/api/export?format=html&scope=all');
+  const text = typeof html.data === 'string' ? html.data : '';
+  ok('HTML 导出包含父分组标题', text.indexOf('<H3>二级测试父改</H3>') > -1);
+  ok('HTML 导出包含子分组标题', text.indexOf('<H3>二级测试子改</H3>') > -1);
+  ok('HTML 导出中父子分组为嵌套结构',
+    /<H3>二级测试父改<\/H3>[\s\S]*<H3>二级测试子改<\/H3>/.test(text));
+
+  const nestedHtml = '<!DOCTYPE NETSCAPE-Bookmark-file-1><DL><p>' +
+    '<DT><H3>导入父组</H3><DL><p>' +
+    '<DT><A HREF="https://nested-parent.test">父组书签</A>' +
+    '<DT><H3>导入子组</H3><DL><p>' +
+    '<DT><A HREF="https://nested-child.test">子组书签</A>' +
+    '</DL><p></DL><p></DL><p>';
+  const imp = await call('/api/admin/import', { method: 'POST', body: { mode: 'merge', data: nestedHtml } });
+  ok('嵌套 HTML 导入成功', imp.status === 200 && imp.data.added === 2, JSON.stringify(imp.data));
+
+  const d2 = await call('/api/admin/data');
+  const ip = (d2.data.groups || []).find(g => g.name === '导入父组');
+  const ic = (d2.data.groups || []).find(g => g.name === '导入子组');
+  ok('嵌套 HTML 解析出父子关系', !!ip && !!ic && ic.parentId === ip.id, JSON.stringify(ic));
+  const cy = (d2.data.links || []).find(l => l.url === 'https://nested-child.test');
+  ok('子组书签归属子分组', !!cy && !!ic && cy.groupId === ic.id);
+
+  // JSON 合并同样保留父子关系
+  const jsonNest = {
+    groups: [
+      { id: 'jp1', name: 'JSON父组', icon: '', order: 100 },
+      { id: 'jc1', name: 'JSON子组', icon: '', parentId: 'jp1', order: 1 }
+    ],
+    links: [{ title: 'JSON子书签', url: 'https://json-nested.test', groupId: 'jc1', visibility: 'public' }]
+  };
+  const jimp = await call('/api/admin/import', { method: 'POST', body: { mode: 'merge', data: JSON.stringify(jsonNest) } });
+  ok('JSON 合并导入父子分组', jimp.status === 200 && jimp.data.added === 1, JSON.stringify(jimp.data));
+  const d4 = await call('/api/admin/data');
+  const jp = (d4.data.groups || []).find(g => g.name === 'JSON父组');
+  const jc = (d4.data.groups || []).find(g => g.name === 'JSON子组');
+  ok('JSON 合并保留 parentId', !!jp && !!jc && jc.parentId === jp.id, JSON.stringify(jc));
+  const jpDel = await call('/api/admin/group', { method: 'POST', body: { action: 'delete', id: jp.id, force: true } });
+  ok('清理 JSON 合并的父子分组', jpDel.status === 200 && jpDel.data.deletedGroups === 2, JSON.stringify(jpDel.data));
+
+  const del1 = await call('/api/admin/group', { method: 'POST', body: { action: 'delete', id: pid } });
+  ok('删除含子分组的父分组需确认(409)', del1.status === 409 && del1.data.children === 1, JSON.stringify(del1.data));
+  const del2 = await call('/api/admin/group', { method: 'POST', body: { action: 'delete', id: pid, force: true } });
+  ok('force 删除父分组并级联子分组',
+    del2.status === 200 && del2.data.deletedGroups === 2 && del2.data.deletedLinks === 2,
+    JSON.stringify(del2.data));
+  const d3 = await call('/api/admin/data');
+  ok('父子分组及其书签已清理', !(d3.data.groups || []).some(g => g.id === pid || g.id === cid) &&
+    !(d3.data.links || []).some(l => l.url === 'https://sub-child.test'));
+
+  const ipDel = await call('/api/admin/group', { method: 'POST', body: { action: 'delete', id: ip.id, force: true } });
+  ok('清理导入的父子分组', ipDel.status === 200 && ipDel.data.deletedGroups === 2, JSON.stringify(ipDel.data));
+}
+
 /* ---------- 汇总 ---------- */
 console.log('\n' + '='.repeat(46));
 console.log('  通过：' + pass + '    失败：' + fail + '    总计：' + (pass + fail));

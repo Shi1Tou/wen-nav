@@ -131,6 +131,40 @@
     if (!s) return '?';
     return /[\u4e00-\u9fa5]/.test(s[0]) ? s[0] : s[0].toUpperCase();
   }
+  /**
+   * 将分组整理为最多两级的展示结构。
+   * 返回 flat: [{group, depth}]，父分组在前，子分组紧随其后。
+   */
+  function groupTree(groups) {
+    const all = (groups || []).slice();
+    const byId = {};
+    all.forEach(g => { byId[g.id] = g; });
+    const cmp = (a, b) => (a.order || 0) - (b.order || 0);
+    const top = all.filter(g => !g.parentId || !byId[g.parentId] || g.parentId === g.id).sort(cmp);
+    const childrenMap = {};
+    all.forEach(g => {
+      if (g.parentId && byId[g.parentId] && g.parentId !== g.id) {
+        (childrenMap[g.parentId] = childrenMap[g.parentId] || []).push(g);
+      }
+    });
+    Object.keys(childrenMap).forEach(k => childrenMap[k].sort(cmp));
+    const flat = [];
+    const seen = new Set();
+    top.forEach(p => {
+      flat.push({ group: p, depth: 0 });
+      seen.add(p.id);
+      (childrenMap[p.id] || []).forEach(c => { flat.push({ group: c, depth: 1 }); seen.add(c.id); });
+    });
+    // 异常数据（循环引用等）兜底为顶级分组
+    all.forEach(g => { if (!seen.has(g.id)) flat.push({ group: g, depth: 0 }); });
+    return { all: all, byId: byId, top: top, childrenMap: childrenMap, flat: flat, cmp: cmp };
+  }
+
+  /** 下拉选项展示文案（子分组缩进） */
+  function groupOptionLabel(g, depth) {
+    return (depth ? '　└ ' : '') + (g.icon ? g.icon + ' ' : '') + g.name;
+  }
+
   function providerUrl(provider, domain) {
     if (!domain) return '';
     switch (provider) {
@@ -441,8 +475,14 @@
   function renderLinksTab() {
     const d = S.data;
     if (!d) return;
-    const groups = (d.groups || []).slice().sort((a, b) => (a.order || 0) - (b.order || 0));
-    const gname = id => { const g = groups.find(x => x.id === id); return g ? g.name : '未分组'; };
+    const tree = groupTree(d.groups);
+    const groups = tree.all;
+    const gname = id => {
+      const g = tree.byId[id];
+      if (!g) return '未分组';
+      const p = g.parentId ? tree.byId[g.parentId] : null;
+      return p ? p.name + ' / ' + g.name : g.name;
+    };
 
     const panel = document.createElement('div');
     panel.className = 'tab-panel';
@@ -456,7 +496,7 @@
         '<input class="search-mini" id="lnkFilter" placeholder="筛选标题 / 网址 / 描述…" value="' + esc(S.filter) + '">' +
         '<select class="select" id="lnkGroupFilter" style="flex:0 0 auto;width:auto;min-width:120px">' +
           '<option value="">全部分组</option>' +
-          groups.map(g => '<option value="' + esc(g.id) + '">' + esc(g.name) + '</option>').join('') +
+          tree.flat.map(x => '<option value="' + esc(x.group.id) + '">' + esc(groupOptionLabel(x.group, x.depth)) + '</option>').join('') +
           '<option value="__none__">未分组</option>' +
         '</select>' +
         '<select class="select" id="lnkVisFilter" style="flex:0 0 auto;width:auto;min-width:110px">' +
@@ -477,7 +517,11 @@
       const vf = $('#lnkVisFilter').value;
       let items = (d.links || []).slice().sort((a, b) => (a.order || 0) - (b.order || 0));
       if (gf === '__none__') items = items.filter(l => !groups.some(g => g.id === l.groupId));
-      else if (gf) items = items.filter(l => l.groupId === gf);
+      else if (gf) {
+        // 选中父分组时，同时显示其子分组下的书签
+        items = items.filter(l => l.groupId === gf ||
+          (tree.byId[l.groupId] && tree.byId[l.groupId].parentId === gf));
+      }
       if (vf) items = items.filter(l => l.visibility === vf);
       if (q) {
         items = items.filter(l =>
@@ -615,7 +659,7 @@
     function editLink(link) {
       const isNew = !link;
       const l = link || { title: '', url: '', desc: '', icon: '', iconType: 'auto', visibility: 'public', groupId: '' };
-      const groupsOpt = (d.groups || []).slice().sort((a, b) => (a.order || 0) - (b.order || 0));
+      const tree = groupTree(d.groups);
 
       const body =
         '<div class="field"><label>名称<span class="req">*</span></label>' +
@@ -627,8 +671,8 @@
         '<div class="row2">' +
           '<div class="field"><label>所属分组</label><select class="select" id="fGroup">' +
             '<option value="">未分组</option>' +
-            groupsOpt.map(g => '<option value="' + esc(g.id) + '"' + (g.id === l.groupId ? ' selected' : '') + '>' +
-              esc((g.icon ? g.icon + ' ' : '') + g.name) + '</option>').join('') +
+            tree.flat.map(x => '<option value="' + esc(x.group.id) + '"' + (x.group.id === l.groupId ? ' selected' : '') + '>' +
+              esc(groupOptionLabel(x.group, x.depth)) + '</option>').join('') +
           '</select></div>' +
           '<div class="field"><label>可见性</label><select class="select" id="fVis">' +
             '<option value="public"' + (l.visibility !== 'private' ? ' selected' : '') + '>公开（所有人可见）</option>' +
@@ -817,7 +861,7 @@
         '<h3>🗂️ 分组与排序</h3><div class="spacer"></div>' +
         '<button class="btn btn-primary btn-sm" id="addGroup" type="button">＋ 新建分组</button>' +
       '</div>' +
-      '<div class="notice info" style="font-size:12px">分组顺序即前台展示顺序。拖动 ⠿ 或用 ↑↓ 调整，改动自动保存。</div>' +
+      '<div class="notice info" style="font-size:12px">支持两级分组：顶级分组下可建子分组。拖动 ⠿ 或 ↑↓ 可在同一级内排序，改动自动保存。</div>' +
       '<div class="data-list" id="grpList"></div>';
     $('#tabHost').innerHTML = '';
     $('#tabHost').appendChild(panel);
@@ -826,23 +870,36 @@
     let dragId = null;
 
     function countOf(gid) { return (d.links || []).filter(l => l.groupId === gid).length; }
+    function tree() { return groupTree(d.groups); }
+
+    function siblingsOf(g) {
+      const t = tree();
+      const pid = (g.parentId && t.byId[g.parentId]) ? g.parentId : '';
+      return (pid ? (t.childrenMap[pid] || []) : t.top).slice().sort(t.cmp);
+    }
 
     function draw() {
-      const items = (d.groups || []).slice().sort((a, b) => (a.order || 0) - (b.order || 0));
-      if (items.length === 0) {
+      const t = tree();
+      if (t.all.length === 0) {
         listEl.innerHTML = '<div class="empty-list"><div class="big">🗂️</div>还没有分组，点击右上角新建</div>';
         return;
       }
       listEl.innerHTML = '';
-      items.forEach((g, i) => {
+      t.flat.forEach(entry => {
+        const g = entry.group;
+        const depth = entry.depth;
+        const kids = t.childrenMap[g.id] || [];
         const row = document.createElement('div');
-        row.className = 'list-item';
+        row.className = 'list-item' + (depth ? ' sub-group-row' : '');
         row.draggable = true;
         row.dataset.id = g.id;
+        row.dataset.parentId = g.parentId || '';
+        if (depth) row.style.paddingLeft = '38px';
 
         const grip = document.createElement('span');
         grip.className = 'li-grip';
         grip.textContent = '⠿';
+        grip.title = '拖动排序（仅同级）';
         row.appendChild(grip);
 
         const ico = document.createElement('div');
@@ -853,14 +910,17 @@
 
         const main = document.createElement('div');
         main.className = 'li-main';
+        let meta = '<span class="badge badge-blue">' + countOf(g.id) + ' 个书签</span>';
+        if (depth === 0 && kids.length) meta += '<span>' + kids.length + ' 个子分组</span>';
+        if (depth === 1) meta += '<span class="badge badge-gray">子分组</span>';
         main.innerHTML = '<div class="li-title">' + esc(g.name) + '</div>' +
-          '<div class="li-meta"><span class="badge badge-blue">' + countOf(g.id) + ' 个书签</span>' +
-          '<span>顺序 ' + (g.order || 0) + '</span></div>';
+          '<div class="li-meta">' + meta + '</div>';
         row.appendChild(main);
 
         const acts = document.createElement('div');
         acts.className = 'li-actions';
         acts.innerHTML =
+          (depth === 0 ? '<button class="mini-btn" type="button" data-act="child" title="新建子分组">＋</button>' : '') +
           '<button class="mini-btn up" type="button" title="上移">↑</button>' +
           '<button class="mini-btn down" type="button" title="下移">↓</button>' +
           '<button class="mini-btn" type="button" data-act="edit" title="编辑">✎</button>' +
@@ -873,19 +933,15 @@
           const act = b.dataset.act;
           if (act === 'edit') editGroup(g);
           else if (act === 'del') delGroup(g);
+          else if (act === 'child') editGroup(null, g.id);
           else {
-            const delta = b.classList.contains('up') ? -1 : 1;
-            const t = i + delta;
-            if (t < 0 || t >= items.length) return;
-            const copy = items.slice();
-            const [m] = copy.splice(i, 1);
-            copy.splice(t, 0, m);
-            persist(copy);
+            moveSibling(g, b.classList.contains('up') ? -1 : 1);
           }
         });
 
         row.addEventListener('dragstart', e => {
-          dragId = g.id; row.classList.add('dragging');
+          dragId = g.id;
+          row.classList.add('dragging');
           e.dataTransfer.effectAllowed = 'move';
           try { e.dataTransfer.setData('text/plain', g.id); } catch (err) {}
         });
@@ -899,29 +955,34 @@
           e.preventDefault();
           row.classList.remove('drag-over');
           if (!dragId || dragId === g.id) return;
-          const copy = items.slice();
-          const si = copy.findIndex(x => x.id === dragId);
-          const di = copy.findIndex(x => x.id === g.id);
+          const src = tree().byId[dragId];
+          if (!src || (src.parentId || '') !== (g.parentId || '')) {
+            toast('只能在同一级分组内拖动排序', 'err', 2200);
+            return;
+          }
+          const list = siblingsOf(g).slice();
+          const si = list.findIndex(x => x.id === dragId);
+          const di = list.findIndex(x => x.id === g.id);
           if (si < 0 || di < 0) return;
-          const [m] = copy.splice(si, 1);
-          copy.splice(di, 0, m);
-          persist(copy);
+          const [m] = list.splice(si, 1);
+          list.splice(di, 0, m);
+          persistSiblings(list);
         });
 
         listEl.appendChild(row);
       });
     }
 
-    async function persist(ordered) {
-      const next = ordered.map((g, i) => ({ ...g, order: i + 1 }));
-      d.groups = next;
+    async function persistSiblings(list) {
+      const updates = list.map((g, i) => ({ id: g.id, order: i + 1 }));
+      updates.forEach(u => {
+        const g = (d.groups || []).find(x => x.id === u.id);
+        if (g) g.order = u.order;
+      });
       draw();
       syncFront();
       try {
-        await api(API.group, {
-          method: 'POST',
-          body: { action: 'reorder', orders: next.map(g => ({ id: g.id, order: g.order })) }
-        });
+        await api(API.group, { method: 'POST', body: { action: 'reorder', orders: updates } });
         toast('分组顺序已保存', 'ok', 1200);
       } catch (e) {
         toast('保存失败：' + e.message, 'err');
@@ -929,48 +990,80 @@
       }
     }
 
-    function editGroup(g) {
+    function moveSibling(g, delta) {
+      const list = siblingsOf(g);
+      const idx = list.findIndex(x => x.id === g.id);
+      const target = idx + delta;
+      if (idx < 0 || target < 0 || target >= list.length) return;
+      const copy = list.slice();
+      const [m] = copy.splice(idx, 1);
+      copy.splice(target, 0, m);
+      persistSiblings(copy);
+    }
+
+    function editGroup(g, presetParentId) {
       const isNew = !g;
-      const v = g || { name: '', icon: '', order: (d.groups || []).length + 1 };
+      const t = tree();
+      const v = g || { name: '', icon: '', parentId: presetParentId || '' };
+      const hasChildren = g ? (t.childrenMap[g.id] || []).length > 0 : false;
+      const parentOptions = t.top
+        .filter(p => !g || p.id !== g.id)
+        .map(p => '<option value="' + esc(p.id) + '"' + ((v.parentId || '') === p.id ? ' selected' : '') + '>' +
+          esc(p.name) + '</option>').join('');
+      const parentField = hasChildren
+        ? '<div class="field"><label>上级分组</label>' +
+          '<input class="input" value="（顶级分组）" disabled>' +
+          '<div class="field-hint">该分组下已有子分组，不能移动为子分组。</div></div>'
+        : '<div class="field"><label>上级分组</label>' +
+          '<select class="select" id="gParent">' +
+            '<option value=""' + (!v.parentId ? ' selected' : '') + '>（顶级分组）</option>' +
+            parentOptions +
+          '</select>' +
+          '<div class="field-hint">最多支持两级；子分组不能再作为其它分组的上级。</div></div>';
       const body =
         '<div class="field"><label>分组名称<span class="req">*</span></label>' +
           '<input class="input" id="gName" maxlength="40" value="' + esc(v.name) + '" placeholder="例如：常用工具"></div>' +
         '<div class="field"><label>分组图标</label>' +
           '<input class="input" id="gIcon" maxlength="8" value="' + esc(v.icon) + '" placeholder="可填 emoji，如 ⭐ 🛠️ 📚（留空则默认 📁）">' +
           '<div class="field-hint">建议使用单个 emoji 字符，显示效果最好。</div></div>' +
-        '<div class="field"><label>显示顺序</label>' +
-          '<input class="input" id="gOrder" type="number" min="0" step="1" value="' + (v.order || 0) + '">' +
-          '<div class="field-hint">数字越小越靠前；也可以直接用列表里的拖动排序。</div></div>';
+        parentField;
       const foot =
         '<button class="btn btn-ghost" type="button" id="subCancel">取消</button>' +
         '<button class="btn btn-primary" type="button" id="subSave">' + (isNew ? '创建分组' : '保存') + '</button>';
-      const mask = openSub(isNew ? '新建分组' : '编辑分组', body, foot);
+      const mask = openSub(isNew ? (v.parentId ? '新建子分组' : '新建分组') : '编辑分组', body, foot);
       $('#subCancel', mask).addEventListener('click', closeSub);
       $('#subSave', mask).addEventListener('click', withBusy($('#subSave', mask), async () => {
         const name = $('#gName', mask).value.trim();
         if (!name) { toast('请填写分组名称', 'err'); return; }
-        const payload = { name: name, icon: $('#gIcon', mask).value.trim(), order: Number($('#gOrder', mask).value) || 0 };
+        const payload = {
+          name: name,
+          icon: $('#gIcon', mask).value.trim(),
+          parentId: hasChildren ? (g.parentId || '') : $('#gParent', mask).value
+        };
         if (isNew) {
-          const res = await api(API.group, { method: 'POST', body: { action: 'create', group: payload } });
-          d.groups.push(res.group);
+          await api(API.group, { method: 'POST', body: { action: 'create', group: payload } });
         } else {
-          const res = await api(API.group, { method: 'POST', body: { action: 'update', id: g.id, group: payload } });
-          const idx = d.groups.findIndex(x => x.id === g.id);
-          if (idx > -1) d.groups[idx] = res.group;
+          await api(API.group, { method: 'POST', body: { action: 'update', id: g.id, group: payload } });
         }
         closeSub();
-        draw();
-        syncFront();
+        await loadAdminData(true);
         toast(isNew ? '分组已创建' : '分组已保存', 'ok', 1500);
       }));
       setTimeout(() => $('#gName', mask).focus(), 60);
     }
 
     async function delGroup(g) {
-      const n = countOf(g.id);
+      const t = tree();
+      const kids = t.childrenMap[g.id] || [];
+      const childLinks = kids.reduce((sum, k) => sum + countOf(k.id), 0);
+      const n = countOf(g.id) + childLinks;
       let force = false;
-      if (n > 0) {
-        const ok = confirmBox('分组「' + g.name + '」下还有 ' + n + ' 个书签。\n\n确定 = 连同这 ' + n + ' 个书签一起删除\n取消 = 放弃删除\n\n（如只想删分组、保留书签，请先将书签移到其它分组）');
+      if (n > 0 || kids.length > 0) {
+        const ok = confirmBox(
+          '分组「' + g.name + '」' +
+          (kids.length ? '下还有 ' + kids.length + ' 个子分组，' : '') +
+          '共 ' + n + ' 个书签。\n\n确定 = 连同子分组和书签一起删除\n取消 = 放弃删除\n\n' +
+          '（如只想删分组、保留书签，请先将书签移到其它分组）');
         if (!ok) return;
         force = true;
       } else if (!confirmBox('确定删除分组「' + g.name + '」？')) {
@@ -978,17 +1071,14 @@
       }
       try {
         await api(API.group, { method: 'POST', body: { action: 'delete', id: g.id, force: force } });
-        d.groups = d.groups.filter(x => x.id !== g.id);
-        if (force) d.links = d.links.filter(l => l.groupId !== g.id);
-        draw();
-        syncFront();
+        await loadAdminData(true);
         toast('分组已删除', 'ok', 1500);
       } catch (e) {
         toast('删除失败：' + e.message, 'err');
       }
     }
 
-    $('#addGroup').addEventListener('click', () => editGroup(null));
+    $('#addGroup').addEventListener('click', () => editGroup(null, ''));
     draw();
   }
 
@@ -999,8 +1089,13 @@
     const d = S.data;
     if (!d) return;
 
-    const groups = () => (S.data.groups || []).slice().sort((a, b) => (a.order || 0) - (b.order || 0));
-    const gname = id => { const g = (S.data.groups || []).find(x => x.id === id); return g ? g.name : '未分组'; };
+    const tree = groupTree(d.groups);
+    const gname = id => {
+      const g = tree.byId[id];
+      if (!g) return '未分组';
+      const p = g.parentId ? tree.byId[g.parentId] : null;
+      return p ? p.name + ' / ' + g.name : g.name;
+    };
 
     const panel = document.createElement('div');
     panel.className = 'tab-panel';
@@ -1027,7 +1122,7 @@
           '<select class="select" id="bvGroup" style="flex:0 0 auto;width:auto;min-width:120px">' +
             '<option value="">全部分组</option>' +
             '<option value="__none__">未分组</option>' +
-            groups().map(g => '<option value="' + esc(g.id) + '">' + esc(g.name) + '</option>').join('') +
+            tree.flat.map(x => '<option value="' + esc(x.group.id) + '">' + esc(groupOptionLabel(x.group, x.depth)) + '</option>').join('') +
           '</select>' +
           '<select class="select" id="bvVis" style="flex:0 0 auto;width:auto;min-width:110px">' +
             '<option value="">全部可见性</option><option value="public">仅公开</option><option value="private">仅私密</option>' +
@@ -1056,8 +1151,11 @@
       const gf = $('#bvGroup').value;
       const vf = $('#bvVis').value;
       let list = (S.data.links || []).slice().sort((a, b) => (a.order || 0) - (b.order || 0));
-      if (gf === '__none__') list = list.filter(l => !(S.data.groups || []).some(g => g.id === l.groupId));
-      else if (gf) list = list.filter(l => l.groupId === gf);
+      if (gf === '__none__') list = list.filter(l => !tree.all.some(g => g.id === l.groupId));
+      else if (gf) {
+        list = list.filter(l => l.groupId === gf ||
+          (tree.byId[l.groupId] && tree.byId[l.groupId].parentId === gf));
+      }
       if (vf) list = list.filter(l => (l.visibility === 'private' ? 'private' : 'public') === vf);
       if (q) {
         list = list.filter(l =>
